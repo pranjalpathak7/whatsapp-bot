@@ -17,7 +17,6 @@ let isStarting = false;
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 let stableTimer = null;
-let startupAlertSent = false;
 let cachedWaVersion = null;
 let cachedWaVersionAt = 0;
 
@@ -153,19 +152,6 @@ async function startBot() {
 
                 // Provide socket to message handler for background crons
                 messageHandler.setSocket(sock);
-
-                // Send Startup Notification to user once per process boot
-                if (!startupAlertSent) {
-                    startupAlertSent = true;
-                    setTimeout(() => {
-                        if (globalSock !== sock) return;
-                        sock.sendMessage('919140770471@s.whatsapp.net', {
-                            text: '🟢 *System Alert:* Primary Bot (Rashi v5) has successfully started and is now fully functional!'
-                        }).catch((e) => {
-                            console.error('Failed to send startup notification', e?.message || e);
-                        });
-                    }, 3000);
-                }
 
                 // Subscribe to live presence updates for the default recipient
                 try {
