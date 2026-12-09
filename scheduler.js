@@ -5,8 +5,6 @@ const cron = require('node-cron');
 const db = require('./database');
 const dashboardHTML = require('./dashboard_ui');
 const Groq = require('groq-sdk');
-const axios = require('axios');
-const cdcScraper = require('./cdc_scraper');
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY }); 
 const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD || "rashi";
@@ -161,58 +159,6 @@ module.exports = {
         app.get('/api/presence', (req, res) => {
             res.json(db.currentPresence);
         });
-
-        // 🛑 NEW: ERP Cookie update endpoint
-        app.post('/api/update-cookie', (req, res) => {
-            try {
-                if (req.body.password !== DASHBOARD_PASSWORD) return res.json({ error: "Wrong Password" });
-                db.erpCookie = req.body.cookie || "";
-                res.json({ success: true });
-            } catch (err) {
-                res.json({ error: "Server error: " + err.message });
-            }
-        });
-
-        // Anti-Timeout Keep-Alive (every 5 minutes)
-        cron.schedule('*/5 * * * *', async () => {
-            if (!db.erpCookie) return;
-            try {
-                // USER REQUEST 4: Dynamically update LAST_ACCESS_TIME so the server doesn't think we are idle
-                db.erpCookie = db.erpCookie.replace(/LAST_ACCESS_TIME=\d+/, 'LAST_ACCESS_TIME=' + Date.now());
-                
-                // Helper to swap JSESSIONID for the correct module
-                const getCookieForModule = (cookieStr, moduleName) => {
-                    let newCookie = cookieStr;
-                    const match = newCookie.match(new RegExp(`${moduleName}=([^;]+)`));
-                    if (match) {
-                        newCookie = newCookie.replace(/JSESSIONID=[^;]+(?:;\s*)?/g, '');
-                        newCookie = `JSESSIONID=${match[1]}; ` + newCookie;
-                    }
-                    return newCookie;
-                };
-
-                const baseHeaders = {
-                    'X-Requested-With': 'XMLHttpRequest',
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-                    'Connection': 'keep-alive'
-                };
-
-                const erpHeaders = { ...baseHeaders, 'Cookie': getCookieForModule(db.erpCookie, 'JSID_IIT_ERP3'), 'Referer': 'https://erp.iitkgp.ac.in/IIT_ERP3/showmenu.htm' };
-                const res = await axios.get('https://erp.iitkgp.ac.in/IIT_ERP3/keepAlive.htm', { headers: erpHeaders });
-                
-                const cdcHeaders = { ...baseHeaders, 'Cookie': getCookieForModule(db.erpCookie, 'JSID_TrainingPlacementSSO'), 'Referer': 'https://erp.iitkgp.ac.in/TrainingPlacementSSO/ERPMonitoring.htm' };
-                await axios.get('https://erp.iitkgp.ac.in/TrainingPlacementSSO/ERPMonitoring.htm', { headers: cdcHeaders });
-
-                // If it returns a logout page, we log it so we know it died.
-                if (res.data && res.data.includes('logoutmsg.htm')) {
-                    console.log('???? [KEEP-ALIVE] Session died. ERP returned logout page.');
-                } else {
-                    console.log('???? [KEEP-ALIVE] Session Extended Successfully for both modules!');
-                }
-            } catch (error) {} // Log quietly
-        });
-
-        // Removed duplicate CDC Scraper cron. Fetching is now exclusively handled by bot.js so it can capture and broadcast newNotices.
 
         try { app.listen(PORT, () => console.log(`🌐 Dashboard: Port ${PORT}`)); } catch(e){}
     }

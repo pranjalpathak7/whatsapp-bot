@@ -221,11 +221,11 @@ async function startbot4() {
             // Without this, WA server will NOT push presence events (available/unavailable)
             // to this socket, because it treats the session as background/inactive.
             markOnlineOnConnect: true,
-            // CRITICAL: Must be warn (not error) so we see the 'no name present' warning
-            // if creds.me.name is missing, which silently blocks presenceSubscribe.
-            logger: pino({ level: 'warn' }),
+            // Only log errors (avoids noisy Baileys app-state sync key missing warnings)
+            logger: pino({ level: 'error' }),
             browser: ['Ubuntu', 'Chrome', '20.0.04'],
             syncFullHistory: false,
+            shouldSyncHistoryMessage: () => false,
             connectTimeoutMs: 60000,
             keepAliveIntervalMs: 30000,
         });
@@ -263,13 +263,13 @@ async function startbot4() {
                 // markOnlineOnConnect:true above makes WA treat this as an active
                 // session, which is what allows it to receive presence push events.
                 // ------------------------------------------------------------------
-                const doSubscribe = async () => {
+                const doSubscribe = async (isInitial = false) => {
                     if (!socketOpen || currentSock !== sock4) return;
                     try {
                         // Step 1: Announce ourselves as available (required handshake)
                         await sock4.sendPresenceUpdate('available');
                         if (!socketOpen || currentSock !== sock4) return;
-                        console.log('🟢 [PRESENCE] Announced self as available');
+                        if (isInitial) console.log('🟢 [PRESENCE] Announced self as available');
 
                         // Step 2: Brief delay for the available state to register
                         await new Promise(r => setTimeout(r, 2000));
@@ -277,8 +277,10 @@ async function startbot4() {
 
                         // Step 3: Now subscribe to target's presence
                         await sock4.presenceSubscribe(TRACK_JID);
-                        console.log(`📶 [PRESENCE] Subscribed to ${TRACK_JID}`);
-                        console.log(`🔍 [PRESENCE] Watching +${TRACK_PHONE} for online/offline events...`);
+                        if (isInitial) {
+                            console.log(`📶 [PRESENCE] Subscribed to ${TRACK_JID}`);
+                            console.log(`🔍 [PRESENCE] Watching +${TRACK_PHONE} for online/offline events...`);
+                        }
                     } catch(e) { 
                         console.error('❌ bot4 presence setup error:', e.message); 
                     }
@@ -286,13 +288,13 @@ async function startbot4() {
 
                 // Run immediately after connect, and then every 4 minutes to keep alive
                 // (WhatsApp presence subscriptions can silently expire)
-                await doSubscribe();
+                await doSubscribe(true);
                 if (presenceSubscribeTimer) {
                     clearInterval(presenceSubscribeTimer);
                     presenceSubscribeTimer = null;
                 }
                 if (socketOpen && currentSock === sock4) {
-                    presenceSubscribeTimer = setInterval(doSubscribe, 4 * 60 * 1000);
+                    presenceSubscribeTimer = setInterval(() => doSubscribe(false), 4 * 60 * 1000);
                 }
             }
             if (connection === 'close') {

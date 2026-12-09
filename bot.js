@@ -127,6 +127,7 @@ async function startBot() {
             browser: ['Ubuntu', 'Chrome', '20.0.04'],
             markOnlineOnConnect: false,
             syncFullHistory: false,
+            shouldSyncHistoryMessage: () => false,
             connectTimeoutMs: 60000,
             keepAliveIntervalMs: 30000
         });
