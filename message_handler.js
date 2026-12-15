@@ -85,8 +85,66 @@ function runShellCommand(cmd, cwd = __dirname) {
 const pendingDownloads = new Map();
 
 let activeSock = null;
+let lastYtDlpUpdateAt = 0;
 
-async function executeDownload(url, maxQuality, sender, sock) {
+function extractYtDlpError(err) {
+    const raw = (err && (err.stderr || err.shortMessage || err.message)) ? String(err.stderr || err.shortMessage || err.message) : 'Unknown yt-dlp error';
+    const errorLines = raw
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .filter(l => /^ERROR:/i.test(l));
+    if (errorLines.length > 0) {
+        return errorLines.join(' | ').substring(0, 350);
+    }
+    const cleaned = raw.replace(/^Command failed with exit code \d+:\s*\S+yt-dlp[^\n]*\n?/i, '').trim();
+    return (cleaned || raw).substring(0, 350);
+}
+
+async function maybeUpdateYtDlp() {
+    const now = Date.now();
+    if (now - lastYtDlpUpdateAt < 6 * 60 * 60 * 1000) {
+        return false;
+    }
+    lastYtDlpUpdateAt = now;
+    await exec('', { update: true });
+    return true;
+}
+
+async function withTempCookies(useCookies, fn) {
+    const cookiesPath = path.join(__dirname, 'cookies.txt');
+    let tempCookiePath = null;
+    if (useCookies && fs.existsSync(cookiesPath)) {
+        tempCookiePath = path.join(os.tmpdir(), `ytdlp_cookies_${Date.now()}_${Math.random().toString(36).slice(2)}.txt`);
+        fs.copyFileSync(cookiesPath, tempCookiePath);
+    }
+    try {
+        return await fn(tempCookiePath);
+    } finally {
+        if (tempCookiePath && fs.existsSync(tempCookiePath)) {
+            try { fs.unlinkSync(tempCookiePath); } catch (e) {}
+        }
+    }
+}
+
+async function fetchMediaInfo(url, useCookies) {
+    return withTempCookies(useCookies, async (cookieFile) => {
+        const execOpts = {
+            dumpJson: true,
+            noWarnings: true,
+            playlistEnd: 1,
+            jsRuntimes: 'node'
+        };
+        if (cookieFile) execOpts.cookies = cookieFile;
+        const res = await exec(url, execOpts);
+        if (typeof res === 'string') {
+            const firstJsonLine = res.split(/\r?\n/).find(line => line.trim().startsWith('{'));
+            return firstJsonLine ? JSON.parse(firstJsonLine) : JSON.parse(res);
+        }
+        return res;
+    });
+}
+
+async function executeDownload(url, maxQuality, sender, sock, useCookies = true) {
     const dlDir = path.join(__dirname, `dl_${Date.now()}`);
     fs.mkdirSync(dlDir, { recursive: true });
     const cookiesPath = path.join(__dirname, 'cookies.txt');
@@ -110,22 +168,26 @@ async function executeDownload(url, maxQuality, sender, sock) {
             : `best[height<=${maxQuality}][ext=mp4]/best`;
     }
 
-    const execOpts = { 
-        output: path.join(dlDir, '%(autonumber)s.%(ext)s'), 
-        format: formatString, 
-        playlistEnd: 10, // Max 10 items to prevent massive YouTube playlist accidents
-        jsRuntimes: 'node',
-        extractorArgs: 'youtube:player_client=ios,android'
+    const runYtDlpDownload = async (tryCookies) => {
+        await withTempCookies(tryCookies, async (cookieFile) => {
+            const execOpts = {
+                output: path.join(dlDir, '%(autonumber)s.%(ext)s'),
+                format: formatString,
+                playlistEnd: 10, // Max 10 items to prevent massive YouTube playlist accidents
+                jsRuntimes: 'node'
+            };
+            if (ffmpegLocation) execOpts.ffmpegLocation = ffmpegLocation;
+            if (cookieFile) execOpts.cookies = cookieFile;
+            await exec(url, execOpts);
+        });
     };
-    if (ffmpegLocation) execOpts.ffmpegLocation = ffmpegLocation;
-    if (fs.existsSync(cookiesPath)) execOpts.cookies = cookiesPath;
 
-    const doDownload = async () => {
+    const doDownload = async (tryCookies) => {
         let msg = maxQuality ? `⬇️ Downloading (Max ${maxQuality}p)...` : `⬇️ Downloading (Best possible quality)...`;
         if (!hasFfmpeg) msg += "\n\n⚠️ *Note:* `ffmpeg` is missing. Quality is capped to 720p.";
         
         await sock.sendMessage(sender, { text: msg });
-        await exec(url, execOpts);
+        await runYtDlpDownload(tryCookies);
         
         const files = fs.readdirSync(dlDir);
         if (files.length === 0) {
@@ -149,20 +211,34 @@ async function executeDownload(url, maxQuality, sender, sock) {
     };
 
     try {
-        await doDownload();
-    } catch (e) { 
-        if (e.message && (e.message.includes('403') || e.message.includes('Forbidden') || e.message.includes('update') || e.message.includes('Sign in'))) {
+        await doDownload(useCookies);
+    } catch (e) {
+        const cleanMsg = extractYtDlpError(e);
+        const shouldRetryUpdate = /403|Forbidden|update|Sign in|login required|unable to extract/i.test(cleanMsg);
+
+        if (useCookies && fs.existsSync(cookiesPath)) {
             try {
-                await sock.sendMessage(sender, { text: "🛡️ Anti-bot protections detected. Updating yt-dlp... (Takes ~10s)" });
-                await exec('', { update: true });
-                await sock.sendMessage(sender, { text: "✅ Binary updated! Retrying..." });
-                await doDownload();
-            } catch (err2) {
-                await sock.sendMessage(sender, { text: "❌ Final retry failed: " + (err2.message.substring(0, 300)) });
+                await doDownload(false);
+                return;
+            } catch (noCookieErr) {
+                e = noCookieErr;
             }
-        } else {
-            await sock.sendMessage(sender, { text: "❌ Download Error: " + (e.message.substring(0, 300)) });
         }
+
+        if (shouldRetryUpdate || /403|Forbidden|update|Sign in|login required|unable to extract/i.test(extractYtDlpError(e))) {
+            try {
+                const updated = await maybeUpdateYtDlp();
+                if (updated) {
+                    await sock.sendMessage(sender, { text: "🛡️ Extractor updated! Retrying..." });
+                }
+                await doDownload(useCookies);
+                return;
+            } catch (err2) {
+                await sock.sendMessage(sender, { text: "❌ Final retry failed: " + extractYtDlpError(err2) });
+                return;
+            }
+        }
+        await sock.sendMessage(sender, { text: "❌ Download Error: " + extractYtDlpError(e) });
     } finally { 
         if (fs.existsSync(dlDir)) {
             try { fs.rmSync(dlDir, { recursive: true, force: true }); } catch (err) {}
@@ -215,7 +291,7 @@ module.exports = {
                     const selectedHeight = state.heights[choice - 1];
                     pendingDownloads.delete(repliedMsgId);
                     await sock.sendMessage(sender, { text: `✅ Selected ${selectedHeight}p. Starting download...` });
-                    executeDownload(state.url, selectedHeight, sender, sock);
+                    executeDownload(state.url, selectedHeight, sender, sock, state.useCookies);
                     return;
                 } else if (!isNaN(choice)) {
                     await sock.sendMessage(sender, { text: "❌ Invalid choice. Please reply with a valid number from the list." });
@@ -845,21 +921,44 @@ module.exports = {
             await sock.sendMessage(sender, { text: "🔍 Fetching available qualities..." });
             
             try {
-                const execOpts = { dumpJson: true, noWarnings: true, jsRuntimes: 'node' };
-                const cookiesPath = path.join(__dirname, 'cookies.txt');
-                if (fs.existsSync(cookiesPath)) execOpts.cookies = cookiesPath;
-                
-                const res = await exec(url, execOpts);
-                const data = typeof res === 'string' ? JSON.parse(res) : res;
+                const hasCookiesFile = fs.existsSync(path.join(__dirname, 'cookies.txt'));
+                let usedCookies = hasCookiesFile;
+                let data;
+                try {
+                    data = await fetchMediaInfo(url, usedCookies);
+                } catch (firstErr) {
+                    if (usedCookies) {
+                        try {
+                            usedCookies = false;
+                            data = await fetchMediaInfo(url, false);
+                        } catch (noCookieErr) {
+                            const updated = await maybeUpdateYtDlp().catch(() => false);
+                            if (!updated) throw noCookieErr;
+                            try {
+                                usedCookies = hasCookiesFile;
+                                data = await fetchMediaInfo(url, usedCookies);
+                            } catch (retryCookieErr) {
+                                if (!hasCookiesFile) throw retryCookieErr;
+                                usedCookies = false;
+                                data = await fetchMediaInfo(url, false);
+                            }
+                        }
+                    } else {
+                        const updated = await maybeUpdateYtDlp().catch(() => false);
+                        if (!updated) throw firstErr;
+                        data = await fetchMediaInfo(url, false);
+                    }
+                }
+
                 let heights = [];
-                if (data.formats) {
+                if (data && data.formats) {
                     heights = [...new Set(data.formats.filter(f => f.vcodec !== 'none' && f.height).map(f => f.height))].sort((a,b) => b-a);
                 }
                 
                 if (heights.length <= 1) {
                     // Only one or zero specific heights found, just download best
                     await sock.sendMessage(sender, { text: "ℹ️ Only one optimal quality found. Downloading..." });
-                    return executeDownload(url, null, sender, sock);
+                    return executeDownload(url, null, sender, sock, usedCookies);
                 }
 
                 // Multiple choices!
@@ -871,14 +970,14 @@ module.exports = {
                 
                 const promptMsg = await sock.sendMessage(sender, { text: promptText });
                 
-                pendingDownloads.set(promptMsg.key.id, { url, heights, sender });
+                pendingDownloads.set(promptMsg.key.id, { url, heights, sender, useCookies: usedCookies });
                 
                 // Clear state after 5 mins to prevent memory leak
                 setTimeout(() => {
                     if (pendingDownloads.has(promptMsg.key.id)) pendingDownloads.delete(promptMsg.key.id);
                 }, 5 * 60 * 1000);
             } catch (e) {
-                await sock.sendMessage(sender, { text: "❌ Error fetching qualities: " + e.message.substring(0, 200) });
+                await sock.sendMessage(sender, { text: "❌ Error fetching qualities: " + extractYtDlpError(e) });
             }
             return;
         }
